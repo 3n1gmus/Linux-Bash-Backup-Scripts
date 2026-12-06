@@ -1,9 +1,9 @@
 #!/bin/bash
 
 # ==============================================================================
-# CONFIGURATION (Must match your sync script settings)
+# CONFIGURATION (Update with your actual SSH details)
 # ==============================================================================
-SSH_HOST="user@your-remote-server-ip"
+SSH_HOST="user@your-actual-server-ip-or-host"
 REMOTE_SOURCE_DIR="/mnt/ZFS/Public/videos/TV"
 MANIFEST_FILE="./sync_manifest.txt"
 # ==============================================================================
@@ -13,13 +13,10 @@ if [ ! -f "$MANIFEST_FILE" ]; then
     exit 1
 fi
 
-echo "=== Scanning remote source to build expected inventory... ==="
+echo "=== Testing SSH connection and scanning remote source... ==="
 REMOTE_INVENTORY=$(mktemp)
-SORTED_REMOTE=$(mktemp)
-SORTED_MANIFEST=$(mktemp)
-MISSING_ITEMS=$(mktemp)
 
-# Generate remote relative paths using the exact same season-aware logic via Python
+# Pipe Python script via stdin to SSH and capture exit status
 ssh -o ControlMaster=auto -o ControlPath="/tmp/ssh_control_%h_%p_%r" -o ControlPersist=10m "$SSH_HOST" "REMOTE_BASE='$REMOTE_SOURCE_DIR' python3 -" << 'EOF' > "$REMOTE_INVENTORY"
 import os
 
@@ -41,19 +38,29 @@ for entry_name in entries:
         
     items = subdirs if subdirs else [entry_path]
     for item in items:
-        # Print path relative to remote base
         rel_path = os.path.relpath(item, remote_base)
         print(rel_path)
 EOF
 
-# Sort both files to prepare for comparison
+SSH_STATUS=$?
+
+# If SSH failed, abort immediately so we don't get false positives
+if [ $SSH_STATUS -ne 0 ] || [ ! -s "$REMOTE_INVENTORY" ]; then
+    echo "ERROR: Failed to connect to SSH host or retrieve remote inventory."
+    echo "Please check your SSH_HOST configuration and network connection."
+    rm -f "$REMOTE_INVENTORY"
+    exit 1
+fi
+
+SORTED_REMOTE=$(mktemp)
+SORTED_MANIFEST=$(mktemp)
+MISSING_ITEMS=$(mktemp)
+
 sort "$REMOTE_INVENTORY" > "$SORTED_REMOTE"
 sort "$MANIFEST_FILE" > "$SORTED_MANIFEST"
 
-# Find items present in remote inventory but missing from the manifest
 comm -23 "$SORTED_REMOTE" "$SORTED_MANIFEST" > "$MISSING_ITEMS"
 
-# Calculate totals
 total_remote=$(wc -l < "$SORTED_REMOTE")
 total_logged=$(wc -l < "$SORTED_MANIFEST")
 total_missing=$(wc -l < "$MISSING_ITEMS")
@@ -67,14 +74,13 @@ echo "Items NOT YET in manifest (gaps):   $total_missing"
 echo "=================================================="
 
 if [ "$total_missing" -eq 0 ]; then
-    echo " SUCCESS: Every single remote item is accounted for in the manifest!"
+    echo "SUCCESS: Every single remote item is accounted for in the manifest!"
 else
-    echo "️ NOTICE: The following items are in the remote source but NOT in your manifest:"
+    echo "NOTICE: The following items are in the remote source but NOT in your manifest:"
     echo "--------------------------------------------------"
     cat "$MISSING_ITEMS"
     echo "--------------------------------------------------"
-    echo "(Note: If you are still waiting to run Drive 2, these are likely the items left over for it.)"
+    echo "(These are likely the items left over for Drive 2.)"
 fi
 
-# Cleanup temp files
 rm -f "$REMOTE_INVENTORY" "$SORTED_REMOTE" "$SORTED_MANIFEST" "$MISSING_ITEMS"
